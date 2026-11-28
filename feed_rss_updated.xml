@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?><?xml-stylesheet type="text/xsl" href="rss.xsl"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>杰哥的{教学，运维，编程，调板子}小笔记</title><description>杰哥的{教学，运维，编程，调板子}小笔记</description><link>https://jia.je/</link><atom:link href="https://jia.je/feed_rss_updated.xml" rel="self" type="application/rss+xml" /><docs>https://github.com/jiegec/blog-source</docs><language>zh</language><pubDate>Sat, 28 Nov 2026 16:52:51 +0000</pubDate><lastBuildDate>Sat, 28 Nov 2026 16:52:51 +0000</lastBuildDate><ttl>1440</ttl><generator>Zensical RSS</generator><item><title>Loongson LA664 微架构评测</title><category>cpu</category><category>hardware</category><category>la464</category><category>loongarch</category><category>loongson</category><category>performance</category><category>uarch-review</category><description>&lt;h1 id=&quot;loongson-la664-微架构评测&quot;&gt;Loongson LA664 微架构评测&lt;/h1&gt;
+<?xml version="1.0" encoding="UTF-8"?><?xml-stylesheet type="text/xsl" href="rss.xsl"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>杰哥的{教学，运维，编程，调板子}小笔记</title><description>杰哥的{教学，运维，编程，调板子}小笔记</description><link>https://jia.je/</link><atom:link href="https://jia.je/feed_rss_updated.xml" rel="self" type="application/rss+xml" /><docs>https://github.com/jiegec/blog-source</docs><language>zh</language><pubDate>Sat, 28 Nov 2026 18:13:56 +0000</pubDate><lastBuildDate>Sat, 28 Nov 2026 18:13:56 +0000</lastBuildDate><ttl>1440</ttl><generator>Zensical RSS</generator><item><title>Loongson LA664 微架构评测</title><category>cpu</category><category>hardware</category><category>la464</category><category>loongarch</category><category>loongson</category><category>performance</category><category>uarch-review</category><description>&lt;h1 id=&quot;loongson-la664-微架构评测&quot;&gt;Loongson LA664 微架构评测&lt;/h1&gt;
 &lt;h2 id=&quot;背景&quot;&gt;背景&lt;/h2&gt;
 &lt;p&gt;之前分析的大多是国外的微架构，龙芯的却一直没怎么研究过。既然 LA864 快要来了，那就赶在它之前分析一下 &lt;a href=&quot;../../24/loongson-la464/&quot;&gt;LA464&lt;/a&gt; 和 LA664，也是为 &lt;a href=&quot;https://jia.je/unofficial-loongarch-software-optimization-guide/&quot;&gt;Unofficial LoongArch Software Optimization Guide&lt;/a&gt; 积攒数据。测试环境是 3C6000/S @ 2.2GHz。&lt;/p&gt;
 &lt;!-- more --&gt;
@@ -263,6 +263,22 @@
 &lt;p&gt;当 Load 与 Store 不重叠、且不在同一个对齐的 8B 内时，可以同时完成，平均每 0.5 个周期完成一个 Load+Store；若在同一个对齐的 8B 内但不重叠，则退化为串行执行，平均每个周期完成一个 Load+Store；若两者重叠且转发成功，需要七个周期；若重叠但转发失败、且没有跨越缓存行，则需要 14 个周期。&lt;/p&gt;
 &lt;p&gt;重叠时，即使跨越了对齐的 8B，只要不跨越缓存行边界，仍然可以成功转发；一旦跨越缓存行，转发失败，退化到 15 个周期。&lt;/p&gt;
 &lt;p&gt;可见 LA664 的 Store to Load Forwarding 实现与 LA464 相同，性能差异主要来自每周期能完成更多的 Load 和 Store。&lt;/p&gt;
+&lt;h3 id=&quot;memory-dependency-predictor&quot;&gt;Memory Dependency Predictor&lt;/h3&gt;
+&lt;p&gt;测试 LA664 的 MDP 容量，以不同的方式构造有依赖的 Store-Load 对：&lt;/p&gt;
+&lt;p&gt;&lt;img alt=&quot;&quot; src=&quot;../../../../loongson-la664-mdp-1.png&quot; /&gt;&lt;/p&gt;
+&lt;p&gt;可见它可以跟踪 8 个不同的 Load 指令，更多就会性能下降。经过进一步测试，发现 LA664 的 MDP 是这样组织的：&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;一共 8 个表项，按 Load 指令的 PC 查询，估计是全相连，每个表项里有一个 6-bit 的 age counter&lt;/li&gt;
+&lt;li&gt;当用 Load 指令的 PC 查询有表项的时候，就预测为有依赖，不能 Bypass；如果没有表项，就预测为无依赖，可以 Bypass&lt;/li&gt;
+&lt;li&gt;在无表项的时候，如果实际上有依赖，那就预测错误，会创建一个表项，把 age 设置为 0&lt;/li&gt;
+&lt;li&gt;每当命中表项的时候，都预测为有依赖，无论实际有无依赖，age 都加一，加到 63 的时候就把这条表项删掉&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;可见这是一个比较简单粗暴的设计，即使总是有依赖，由于 age 的溢出，每执行 64 次有依赖的 load 有一次错误地预测成了无依赖：&lt;/p&gt;
+&lt;p&gt;&lt;img alt=&quot;&quot; src=&quot;../../../../loongson-la664-mdp-2.png&quot; /&gt;&lt;/p&gt;
+&lt;p&gt;一开始无依赖的时候总是可以正确预测；然后进入连续的有依赖，每 64 次有依赖的 load 都会出现一次预测错误。当 age 还没溢出的时候，即使实际无依赖，也还是会被预测为有依赖。观察下面两组：&lt;/p&gt;
+&lt;p&gt;&lt;img alt=&quot;&quot; src=&quot;../../../../loongson-la664-mdp-3.png&quot; /&gt;&lt;/p&gt;
+&lt;p&gt;&lt;img alt=&quot;&quot; src=&quot;../../../../loongson-la664-mdp-4.png&quot; /&gt;&lt;/p&gt;
+&lt;p&gt;可见在有表项的期间，无论有无依赖，age 都是加一。&lt;/p&gt;
 &lt;h3 id=&quot;l1-dcache&quot;&gt;L1 DCache&lt;/h3&gt;
 &lt;p&gt;官方信息：每核 64KB，4 路组相联。&lt;/p&gt;
 &lt;p&gt;用不同 footprint 的随机 pointer chasing load 测试性能，得到下图：&lt;/p&gt;
