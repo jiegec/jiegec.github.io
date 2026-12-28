@@ -3,6 +3,7 @@
 """Generate raw data markdown content for SPEC CPU 2017/2026 Rate-1 (both INT and FP)"""
 
 from pathlib import Path
+import subprocess
 
 # Parent directory of script (docs/benchmark)
 BASE_DIR = Path(__file__).parent.parent.absolute()
@@ -281,11 +282,11 @@ def format_score(score):
             return f"{score:.2f}"
 
 
-def parse_score_from_file(filepath, test_type="fp2017"):
-    """Extract score from SPEC result file
+def parse_score_from_text(text, test_type="fp2017"):
+    """Extract score from SPEC result file content
 
     Args:
-        filepath: Path to the result file
+        text: Content of the result file
         test_type: 'int2017', 'fp2017', 'int2026', or 'fp2026'
     """
     # Determine the score pattern based on test type
@@ -302,26 +303,31 @@ def parse_score_from_file(filepath, test_type="fp2017"):
         score_pattern = "SPECrate(R)2026_fp_base"
         est_pattern = "Est. SPECrate(R)2026_fp_base"
 
-    with open(filepath, "r", encoding="utf-8") as f:
-        for line in f:
-            # Look for score line
-            if score_pattern in line:
-                # Format: SPECrate(R)2017_fp_base                 11.6
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    try:
-                        return float(parts[-1])
-                    except ValueError:
-                        pass
-            elif est_pattern in line:
-                # Format: Est. SPECrate(R)2017_fp_base            9.91
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    try:
-                        return float(parts[-1])
-                    except ValueError:
-                        pass
+    for line in text.splitlines():
+        # Look for score line
+        if score_pattern in line:
+            # Format: SPECrate(R)2017_fp_base                 11.6
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                try:
+                    return float(parts[-1])
+                except ValueError:
+                    pass
+        elif est_pattern in line:
+            # Format: Est. SPECrate(R)2017_fp_base            9.91
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                try:
+                    return float(parts[-1])
+                except ValueError:
+                    pass
     return None
+
+
+def parse_score_from_file(filepath, test_type="fp2017"):
+    """Extract score from SPEC result file."""
+    with open(filepath, "r", encoding="utf-8") as f:
+        return parse_score_from_text(f.read(), test_type)
 
 
 def get_platform_type(cpu_name):
@@ -1002,6 +1008,159 @@ def simplify_memory(mem_str):
     return result
 
 
+def get_repo_root():
+    """Return the git repository root, or None if git is unavailable."""
+    try:
+        root = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=BASE_DIR,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return Path(root) if root else None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def is_benchmark_data_path(path):
+    """Whether a repo-relative path is a benchmark data file (legacy paths included)."""
+    return path.startswith("docs/data/") or path.startswith("docs/benchmark/data")
+
+
+def get_benchmark_file_history(repo_root):
+    """Map repo-relative data file paths to their chronological content changes.
+
+    Each event is ``{"date": iso, "action": "added" | "modified"}``.
+
+    Pure rename commits (R100) are ignored: the history of the old path is
+    carried over to the new path without adding an event.  This also follows
+    historical directory moves such as docs/data -> docs/benchmark/data ->
+    docs/benchmark/data-*.
+    """
+    if repo_root is None:
+        return {}
+
+    try:
+        log = subprocess.check_output(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "log",
+                "--reverse",
+                "--format=%x1e%H%x1f%aI",
+                "--name-status",
+                "-M",
+            ],
+            text=True,
+            errors="replace",
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+
+    histories = {}
+    for record in log.split("\x1e"):
+        if not record.strip():
+            continue
+        lines = record.splitlines()
+        header = lines[0].split("\x1f")
+        if len(header) < 2:
+            continue
+        commit, date = header[0], header[1]
+
+        for line in lines[1:]:
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            status = parts[0]
+            if status.startswith("R") or status.startswith("C"):
+                if len(parts) < 3:
+                    continue
+                old_path, new_path = parts[1], parts[2]
+                if not is_benchmark_data_path(new_path):
+                    if status.startswith("R"):
+                        histories.pop(old_path, None)
+                    continue
+                if status in ("R100", "C100"):
+                    if old_path in histories:
+                        histories[new_path] = histories[old_path]
+                    elif new_path not in histories:
+                        histories[new_path] = []
+                    if status == "R100":
+                        histories.pop(old_path, None)
+                else:
+                    previous = (
+                        histories.pop(old_path, [])
+                        if status.startswith("R")
+                        else histories.get(new_path, [])
+                    )
+                    histories[new_path] = previous + [
+                        {
+                            "commit": commit,
+                            "path": new_path,
+                            "date": date,
+                            "action": "added"
+                            if status.startswith("C")
+                            else "modified",
+                        }
+                    ]
+            elif status == "D":
+                if len(parts) >= 2 and is_benchmark_data_path(parts[1]):
+                    histories.pop(parts[1], None)
+            elif status in ("A", "M", "T"):
+                if len(parts) >= 2 and is_benchmark_data_path(parts[1]):
+                    path = parts[1]
+                    histories[path] = histories.get(path, []) + [
+                        {
+                            "commit": commit,
+                            "path": path,
+                            "date": date,
+                            "action": "added" if status == "A" else "modified",
+                        }
+                    ]
+    return histories
+
+
+def fetch_git_blobs(repo_root, specs):
+    """Fetch file contents for ``<commit>:<path>`` specs using one git batch call."""
+    if repo_root is None or not specs:
+        return {}
+    unique_specs = list(dict.fromkeys(specs))
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "--batch"],
+            input="".join(spec + "\n" for spec in unique_specs).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return {}
+    if proc.returncode != 0:
+        return {}
+
+    data = proc.stdout
+    blobs = {}
+    pos = 0
+    for spec in unique_specs:
+        newline = data.find(b"\n", pos)
+        if newline == -1:
+            break
+        header = data[pos:newline].decode("utf-8", "replace")
+        pos = newline + 1
+        parts = header.split()
+        if len(parts) < 3 or parts[1] != "blob" or not parts[2].isdigit():
+            continue
+        size = int(parts[2])
+        content = data[pos : pos + size]
+        pos += size
+        if data[pos : pos + 1] == b"\n":
+            pos += 1
+        blobs[spec] = content.decode("utf-8", "replace")
+    return blobs
+
+
 def generate_json_data():
     """Generate a JSON-serialisable data structure with full metadata."""
     import json
@@ -1014,7 +1173,11 @@ def generate_json_data():
     ]
     test_types = ["int2017", "fp2017", "int2026", "fp2026"]
 
-    result = {"version": 5, "data": {}}
+    repo_root = get_repo_root()
+    file_histories = get_benchmark_file_history(repo_root)
+
+    result = {"version": 6, "changelog": [], "data": {}}
+    entry_histories = []
 
     for data_dir, os_name in data_dirs:
         os_entry = {}
@@ -1035,7 +1198,7 @@ def generate_json_data():
             if not test_dir.exists():
                 continue
 
-            files = list(test_dir.glob("*.txt"))
+            files = sorted(test_dir.glob("*.txt"))
             if not files:
                 continue
 
@@ -1052,6 +1215,18 @@ def generate_json_data():
                 per_bm, all_data = parse_per_benchmark_data(f, test_type)
                 if all_data:
                     check_frequency_deviation(cpu_display, all_data, str(f))
+                history = []
+                if repo_root is not None:
+                    try:
+                        file_key = (
+                            f.resolve()
+                            .relative_to(repo_root.resolve())
+                            .as_posix()
+                        )
+                        history = file_histories.get(file_key, [])
+                    except ValueError:
+                        history = []
+                last_event = history[-1] if history else None
                 entry = {
                     "cpu_name": cpu_display,
                     "cpu_raw": cpu_raw,
@@ -1068,6 +1243,7 @@ def generate_json_data():
                     "rel_path": f"./{data_dir.name}/{test_dir.name}/{f.name}",
                     "compiler": parse_compiler_from_file(f),
                     "memory": parse_memory_from_file(f),
+                    "commit_date": last_event["date"] if last_event else None,
                 }
                 if per_bm:
                     entry["benchmarks"] = {}
@@ -1087,10 +1263,75 @@ def generate_json_data():
                             if k in bm_data:
                                 entry["benchmarks"][bm][k] = bm_data[k]
                 entries.append(entry)
+                entry_histories.append((entry, history))
             if entries:
                 os_entry[suite_key] = entries
         if os_entry:
             result["data"][os_name] = os_entry
+
+    blob_specs = [
+        f"{event['commit']}:{event['path']}"
+        for _, history in entry_histories
+        for event in history
+    ]
+    blobs = fetch_git_blobs(repo_root, blob_specs)
+
+    changelog_by_day = {}
+    for entry, history in entry_histories:
+        score_test_type = entry["test_type"].split("_", 1)[0]
+        # Merge multiple changes of the same file on the same day into one entry.
+        events_by_day = {}
+        for event in history:
+            events_by_day.setdefault(event["date"][:10], []).append(event)
+
+        previous_ratio = None
+        for day in sorted(events_by_day):
+            events = events_by_day[day]
+            ratios = []
+            for event in events:
+                text = blobs.get(f"{event['commit']}:{event['path']}")
+                ratio = (
+                    parse_score_from_text(text, score_test_type)
+                    if text is not None
+                    else None
+                )
+                ratios.append(ratio)
+
+            action = (
+                "added"
+                if any(event["action"] == "added" for event in events)
+                else "modified"
+            )
+            ratio_after = ratios[-1]
+            change = {
+                "os": entry["os"],
+                "test_type": entry["test_type"],
+                "cpu_name": entry["cpu_name"],
+                "opt_flags": entry["opt_flags"],
+                "action": action,
+                "ratio": ratio_after,
+                "filename": entry["filename"],
+                "rel_path": entry["rel_path"],
+            }
+            if action == "modified":
+                change["previous_ratio"] = previous_ratio
+            changelog_by_day.setdefault(day, {})[entry["rel_path"]] = change
+            previous_ratio = ratio_after
+
+    changelog = []
+    for day in sorted(changelog_by_day, reverse=True):
+        changes = sorted(
+            changelog_by_day[day].values(),
+            key=lambda change: (
+                change["os"],
+                change["test_type"],
+                change["cpu_name"],
+                change["opt_flags"],
+                change["filename"],
+            ),
+        )
+        changelog.append({"date": day, "changes": changes})
+    result["changelog"] = changelog
 
     return result
 
