@@ -2443,11 +2443,11 @@
 </ul>
 <p>从并行计算的角度来说，Map 函数可以尴尬并行，如果 Reduce 函数满足结合律，那么可以用树形的方式进行规约，否则就只能串行规约。拿排序的例子来说，如果要排序一个 int 数组，首先把数组分成 n 份，每一份的类型是 <code>[Integer]</code>，把它作为 Map 函数的输入，也就是说，A 就是 <code>[Integer]</code>，Map 函数进行排序，输出排序后的数组，类型 B 也是 <code>[Integer]</code>，然后 Reduce 函数合并两个已经排好序的数组。这里的 Reduce 满足结合律，所以可以很好地并行。</p>
 <p>再考虑另一个应用，单词出现次数统计：输入若干段文本，Map 函数计算一段文本中的单词出现次数，输入一个字符串，输出一个 <code>Map String Integer</code>，键是单词，值是出现次数，所以 Map 函数的类型是 <code>String -&gt; Map String Integer</code>，Reduce 函数类型是 <code>Map String Integer -&gt; Map String Integer -&gt; Map String Integer</code>，得到单词在所有文本中出现的总次数。可以想象，Reduce 实现类似下面的代码：</p>
-<div class="language-text highlight"><pre><span></span><code>Input: Left, Right
-Output: Result
-For each key in Left.keys() \/ Right.keys():
-    Result[key] = (Left[key] or 0) + (Right[key] or 0)
-</code></pre></div>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>Input: Left, Right
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>Output: Result
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>For each key in Left.keys() \/ Right.keys():
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    Result[key] = (Left[key] or 0) + (Right[key] or 0)
+</span></code></pre></div>
 <p>可以看到，Reduce 函数的内层循环也是可以尴尬并行的，既然可以尴尬并行，那并行度会比树形规约更高，同时也更容易实现。如果基于单词次数统计算法进行抽象，重新设计：</p>
 <ul>
 <li>输入类型是 A，数据是一个 A 数组，表示为 <code>[A]</code></li>
@@ -2457,20 +2457,20 @@ For each key in Left.keys() \/ Right.keys():
 </ul>
 <p>单词统计在上面的抽象下，A 对应 <code>String</code>，也就是输入的文本内容，Map 函数统计单词的出现次数，B 是 <code>String</code>，<code>C</code> 是 Integer；Reduce 之前，同样的单词的 C 会被合并为一个数组 <code>[Integer]</code>，那么 Reduce 函数就是给定一个单词，以及它在各个文本中出现的次数数组，只需要对数组进行求和，就可以得到最终结果。</p>
 <p>这个抽象已经和论文中给出的十分接近了，下面摘抄论文中的描述：</p>
-<div class="language-text highlight"><pre><span></span><code>map (k1, v1) -&gt; list(k2, v2)
-reduce (k2, list(v2)) -&gt; list(v2)
-
-Map, written by the user, takes an input pair and produces a set of
-intermediate key/value pairs. The MapReduce library groups together all
-intermediate values associated with the same intermediate key I and
-passes them to the Reduce function. The Reduce function, also written by
-the user, accepts an intermediate key I and a set of values for that
-key. It merges together these values to form a possibly smaller set of
-values. Typically just zero or one output value is produced per Reduce
-invocation. The intermediate values are supplied to the user’s reduce
-function via an iterator. This allows us to handle lists of values that
-are too large to fit in memory.
-</code></pre></div>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>map (k1, v1) -&gt; list(k2, v2)
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>reduce (k2, list(v2)) -&gt; list(v2)
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>Map, written by the user, takes an input pair and produces a set of
+</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a>intermediate key/value pairs. The MapReduce library groups together all
+</span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a>intermediate values associated with the same intermediate key I and
+</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a>passes them to the Reduce function. The Reduce function, also written by
+</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a>the user, accepts an intermediate key I and a set of values for that
+</span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a>key. It merges together these values to form a possibly smaller set of
+</span><span id="__span-8-10"><a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a>values. Typically just zero or one output value is produced per Reduce
+</span><span id="__span-8-11"><a id="__codelineno-8-11" name="__codelineno-8-11" href="#__codelineno-8-11"></a>invocation. The intermediate values are supplied to the user’s reduce
+</span><span id="__span-8-12"><a id="__codelineno-8-12" name="__codelineno-8-12" href="#__codelineno-8-12"></a>function via an iterator. This allows us to handle lists of values that
+</span><span id="__span-8-13"><a id="__codelineno-8-13" name="__codelineno-8-13" href="#__codelineno-8-13"></a>are too large to fit in memory.
+</span></code></pre></div>
 <p>所以 MapReduce 从逻辑上可以分为三个步骤：</p>
 <ol>
 <li>Map 阶段：节点并行执行 Map 函数，每个节点处理一部分的 <code>(k1, v1)</code> 输入</li>

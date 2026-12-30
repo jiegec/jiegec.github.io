@@ -2175,20 +2175,20 @@
 <p>内存访问是一个比较复杂的操作，它涉及到缓存、页表、内存序等问题。在乱序执行中，要尽量优化内存访问对其他指令的延迟的影响，同时也要保证正确性。这里参考的是 <a href="https://docs.boom-core.org/en/latest/sections/load-store-unit.html">BOOM 的 LSU 设计</a>。</p>
 <p>首先是正确性。一般来说可以认为，Load 是没有副作用的（实际上，Load 会导致 Cache 加载数据，这也引发了以 Meltdown 为首的一系列漏洞），因此可以很激进地预测执行 Load。但是，Store 是有副作用的，写出去的数据就没法还原了。因此，Store 指令只有在 ROB Head 被 Commit 的时候，才会写入到 Cache 中。</p>
 <p>其次是性能，我们希望 Load 指令可以尽快地完成，这样可以使得后续的计算指令可以尽快地开始进行。当 Load 指令的地址已经计算好的时候，就可以去取数据，这时候，首先要去 Store Queue 里面找，如果有 Store 指令要写入的地址等于 Load 的地址，说明后面的 Load 依赖于前面的 Store，如果 Store 的数据已经准备好了，就可以直接把数据转发过来，就不需要从 Cache 中获取，如果数据还没准备好，就需要等待这一条 Store 完成；如果没有找到匹配的 Store 指令，再从内存中取。不过，有一种情况就是，当 Store 指令的地址迟迟没有计算出来，而后面的 Load 已经提前从 Cache 中获取数据了，这时候就会出现错误，所以当 Store 计算出地址的时候，需要检查后面的 Load 指令是否出现地址重合，如果出现了，就要把这条 Load 以及依赖这条 Load 指令的其余指令重新执行。<a href="http://ieeexplore.ieee.org/abstract/document/7029183/">POWER8 处理器微架构论文</a>中对此也有类似的表述：</p>
-<div class="language-text highlight"><pre><span></span><code>The POWER8 IFU also implements mechanisms to mitigate performance
-degradation associated with pipeline hazards. A Store-Hit-Load (SHL) is
-an out-of-order pipeline hazard condition, where an older store executes
-after a younger overlapping load, thus signaling that the load received
-stale data. The POWER8 IFU has logic to detect when this condition
-exists and provide control to avoid the hazard by flushing the load
-instruction which received stale data (and any following instructions).
-When a load is flushed due to detection of a SHL, the fetch address of
-the load is saved and the load is marked on subsequent fetches allowing
-the downstream logic to prevent the hazard. When a marked load
-instruction is observed, the downstream logic introduces an explicit
-register dependency for the load to ensure that it is issued after the
-store operation.
-</code></pre></div>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>The POWER8 IFU also implements mechanisms to mitigate performance
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>degradation associated with pipeline hazards. A Store-Hit-Load (SHL) is
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>an out-of-order pipeline hazard condition, where an older store executes
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>after a younger overlapping load, thus signaling that the load received
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>stale data. The POWER8 IFU has logic to detect when this condition
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>exists and provide control to avoid the hazard by flushing the load
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>instruction which received stale data (and any following instructions).
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>When a load is flushed due to detection of a SHL, the fetch address of
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>the load is saved and the load is marked on subsequent fetches allowing
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>the downstream logic to prevent the hazard. When a marked load
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>instruction is observed, the downstream logic introduces an explicit
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>register dependency for the load to ensure that it is issued after the
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>store operation.
+</span></code></pre></div>
 <p>下面再详细讨论一下 LSU 的设计。</p>
 <h2 id="load-store-unit">Load Store Unit<a class="headerlink" href="#load-store-unit" title="Permanent link">&para;</a></h2>
 <p>LSU 是很重要的一个执行单元，负责 Load/Store/Atomic 等指令的实现。最简单的实现方法是按顺序执行，但由于 pipeline 会被清空，Store/Atomic/Uncached Load 这类有副作用（当然了，如果考虑 Meltdown 类攻击的话，Cached Load 也有副作用，这里就忽略了），需要等到 commit 的时候再执行。这样 LSU 很容易成为瓶颈，特别是在访存指令比较多的时候。</p>
@@ -2197,35 +2197,35 @@ store operation.
 <p>仔细想想，这里还有一个问题：Load 在执行前，更早的 Store 的地址可能还没有就绪，这时候去搜索 Store Queue 得到的结果可能是错的，这时候要么等待所有的 Store 地址都就绪，要么就先执行，再用一些机制来修复这个问题，显然后者 IPC 要更好。</p>
 <p>修复 Load Store 指令相关性问题，一个方法是当一个 Store 提交的时候，检查是否有地址冲突的 Load 指令（那么 Load Queue 也要做成相连搜索的），是否转发了错误的 Store 数据，这也是 <a href="https://docs.boom-core.org/en/latest/sections/load-store-unit.html#memory-ordering-failures">Boom LSU</a> 采用的方法。另一个办法是 Commit 的时候（或者按顺序）重新执行 Load 指令，如果 Load 结果和之前不同，要把后面依赖的刷新掉，这种方式的缺点是每条 Load 指令都要至少访问两次 Cache。<a href="https://repository.upenn.edu/cgi/viewcontent.cgi?article=1228&amp;context=cis_papers">Store Vulnerability Window (SVW): Re-Execution Filtering for Enhanced Load Optimization</a> 属于重新执行 Load 指令的方法，通过 Bloom filter 来减少一些没有必要重复执行的 Load。还有一种办法，就是预测 Load 指令和哪一条 Store 指令有依赖关系，然后直接去访问那一项，如果不匹配，就认为没有依赖。<a href="https://ieeexplore.ieee.org/document/1540957">Scalable Store-Load Forwarding via Store Queue Index Prediction</a> 把 Load 指令分为三类，一类是不确定依赖哪条 Store 指令（Difficult Loads），一类是基本确定依赖哪一条 Store 指令，一类是不依赖 Store 指令。这个有点像 Cache 里面的 Way Prediction 机制。</p>
 <p>分析完了上述一些优化方法，我们也来看一些 CPU 设计采用了哪种方案。首先来分析一下 <a href="https://ieeexplore.ieee.org/abstract/document/7029183">IBM POWER8</a> 的 LSU，首先，可以看到它设计了表项比较多的 virtual STAG/LTAG，然后再转换成表项比较少的 physical STAG/LTAG，这样 LSQ 可以做的比较小，原文：</p>
-<div class="language-text highlight"><pre><span></span><code>A virtual STAG/LTAG scheme is used to minimize dispatch holds due to
-running out of physical SRQ/LRQ entries. When a physical entry in the
-LRQ is freed up, a virtual LTAG will be converted to a real LTAG. When a
-physical entry in the SRQ is freed up, a virtual STAG will be converted
-to a real STAG. Virtual STAG/LTAGs are not issued to the LSU until they
-are subsequently marked as being real in the UniQueue. The ISU can
-assign up to 128 virtual LTAGs and 128 virtual STAGs to each thread.
-</code></pre></div>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>A virtual STAG/LTAG scheme is used to minimize dispatch holds due to
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>running out of physical SRQ/LRQ entries. When a physical entry in the
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>LRQ is freed up, a virtual LTAG will be converted to a real LTAG. When a
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>physical entry in the SRQ is freed up, a virtual STAG will be converted
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>to a real STAG. Virtual STAG/LTAGs are not issued to the LSU until they
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>are subsequently marked as being real in the UniQueue. The ISU can
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>assign up to 128 virtual LTAGs and 128 virtual STAGs to each thread.
+</span></code></pre></div>
 <p>这个思路在 2007 年的论文 <a href="https://dl.acm.org/doi/10.1145/1250662.1250705">Late-Binding: Enabling Unordered Load-Store Queues</a> 里也可以看到，也许 POWER8 参考了这篇论文的设计。可以看到，POWER8 没有采用那些免除 CAM 的方案：</p>
-<div class="language-text highlight"><pre><span></span><code>The SRQ is a 40-entry, real address based CAM structure. Similar to the
-SRQ, the LRQ is a 44-entry, real address based, CAM structure. The LRQ
-keeps track of out-of-order loads, watching for hazards. Hazards
-generally exist when a younger load instruction executes out-of-order
-before an older load or store instruction to the same address (in part
-or in whole). When such a hazard is detected, the LRQ initiates a flush
-of the younger load instruction and all its subsequent instructions from
-the thread, without impacting the instructions from other threads. The
-load is then re-fetched from the I-cache and re-executed, ensuring
-proper load/store ordering.
-</code></pre></div>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>The SRQ is a 40-entry, real address based CAM structure. Similar to the
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>SRQ, the LRQ is a 44-entry, real address based, CAM structure. The LRQ
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>keeps track of out-of-order loads, watching for hazards. Hazards
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>generally exist when a younger load instruction executes out-of-order
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>before an older load or store instruction to the same address (in part
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>or in whole). When such a hazard is detected, the LRQ initiates a flush
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>of the younger load instruction and all its subsequent instructions from
+</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>the thread, without impacting the instructions from other threads. The
+</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>load is then re-fetched from the I-cache and re-executed, ensuring
+</span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>proper load/store ordering.
+</span></code></pre></div>
 <p>而是在传统的两个 CAM 设计的基础上，做了减少物理 LSQ 项目的优化。比较有意思的是，POWER7 和 POWER8 的 L1 Cache 都是 8 路组相连，并且采用了 set-prediction 的方式（应该是通常说的 way-prediction）。</p>
 <p>此外还有一个实现上的小细节，就是在判断 Load 和 Store 指令是否有相关性的时候，由于地址位数比较多，完整比较的延迟比较大，可以牺牲精度的前提下，选取地址的一部分进行比较。<a href="https://ieeexplore.ieee.org/document/8409955">POWER9 论文</a> 提到了这一点：</p>
-<div class="language-text highlight"><pre><span></span><code>POWER8 and prior designs matched the effective address (EA) bits 48:63
-between the younger load and the older store queue entry. In POWER9,
-through a combination of outright matches for EA bits 32:63 and hashed
-EA matches for bits 0:31, false positive avoidance is greatly improved.
-This reduces the number of flushes, which are compulsory for false
-positives.
-</code></pre></div>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>POWER8 and prior designs matched the effective address (EA) bits 48:63
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>between the younger load and the older store queue entry. In POWER9,
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>through a combination of outright matches for EA bits 32:63 and hashed
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>EA matches for bits 0:31, false positive avoidance is greatly improved.
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>This reduces the number of flushes, which are compulsory for false
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>positives.
+</span></code></pre></div>
 <p>这里又是一个精确度和时序上的一个 tradeoff。</p>
 <p>具体到 Load/Store Queue 的大小，其实都不大：</p>
 <ol>
@@ -2542,10 +2542,10 @@ store. Also, the data of the store is bypassed to the load.</p>
 <li>等虚实地址转换完成，再用物理地址验证访问是否正确</li>
 </ol>
 <p>除了 Way Prediction，实际的 L1 DCache 为了每个周期可以处理多条 Load/Store 指令，还会分 Bank。那么每条访存指令要访问哪个 Bank，也需要预测，这和 Way Prediction 是类似的，比如 Zen5 的文档是这么说的：</p>
-<div class="language-text highlight"><pre><span></span><code>Address bits 5:3 and the size of an access along with its DC way determine
-which DC banks are needed for that access. DC way is determined using the
-linear-address-based utag/way-predictor.
-</code></pre></div>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>Address bits 5:3 and the size of an access along with its DC way determine
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>which DC banks are needed for that access. DC way is determined using the
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>linear-address-based utag/way-predictor.
+</span></code></pre></div>
 <p>论文 <a href="https://dl.acm.org/doi/10.1145/3320269.3384746">Take A Way: Exploring the Security Implications of AMD’s Cache Way Predictors</a> 是这么逆向 AMD 的 utag/way predictor 的：</p>
 <ol>
 <li>由于是 VIPT，所以 cache 的 index 位是 VA[11:6]，因此可以构造出不同的虚拟地址，让它对应同一个 set（<code>We pick two random virtual addresses that map to the same cache set.</code>）</li>
